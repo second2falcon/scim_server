@@ -197,6 +197,83 @@ SCIM then cannot see) means authentik leaves that user out of the group, and a g
 names the id it could not resolve. Fix the user sync first (delete the stray account, or switch the setting off so SCIM can
 adopt it), then run a new sync.
 
+## How it works
+
+Every SCIM request passes the middleware (HTTPS, bearer token, throttling) before the controller hands it to the user or
+group service. The services change Nextcloud through its own user and group managers and keep their bookkeeping (SCIM id,
+`externalId`, *managed*, pending deletion) in the app's tables. Changes made outside SCIM reach those tables through
+Nextcloud events, and an hourly background job carries out scheduled deletions.
+
+```mermaid
+flowchart LR
+    IdP["Identity provider<br/>authentik / Entra ID / Okta"]
+    Admin["Administrator<br/>admin settings / occ"]
+
+    subgraph App["scim_server (inside Nextcloud)"]
+        MW["ScimMiddleware<br/>HTTPS only, Bearer token,<br/>throttle failures, log writes"]
+        Ctrl["ScimController<br/>/v2/Users, /v2/Groups,<br/>/v2/ServiceProviderConfig"]
+        US["UserService"]
+        GS["GroupService"]
+        FP["Filter / Patch<br/>parse filters and PATCH ops"]
+        Set["Settings<br/>delete mode, purge days,<br/>managed-only, group regex,<br/>prefix, allow-list, protection"]
+        AC["AdminController /<br/>occ scim:token:create"]
+        Job["PurgeJob<br/>hourly"]
+        L["CleanupListener"]
+        DB[("scim_tokens<br/>scim_users<br/>scim_groups")]
+    end
+
+    NC["Nextcloud core<br/>IUserManager / IGroupManager"]
+
+    IdP -- "SCIM 2.0 JSON" --> MW
+    MW -- "token hash lookup" --> DB
+    MW -- "authenticated" --> Ctrl
+    MW -. "401 / 403 / 429 / 503<br/>as SCIM error" .-> IdP
+    Ctrl --> US & GS
+    US & GS --> FP
+    US & GS -- "read" --> Set
+    US & GS -- "create, update,<br/>disable, delete" --> NC
+    US & GS -- "SCIM id, externalId,<br/>managed, pending delete" --> DB
+    Admin --> AC
+    AC -- "tokens" --> DB
+    AC -- "settings" --> Set
+    Job --> US
+    NC -- "user/group deleted,<br/>user re-enabled" --> L
+    L --> DB
+```
+
+How the IdP's requests map to what happens in Nextcloud:
+
+```mermaid
+flowchart TD
+    R{"SCIM request"}
+
+    R -- "POST /Users" --> UC["create account (id = userName,<br/>random password), mark managed,<br/>set display name, email, active"]
+    R -- "PUT / PATCH /Users/{id}" --> UU{"active?"}
+    UU -- "false" --> Dis["disable account"]
+    UU -- "true" --> En["enable account,<br/>cancel scheduled deletion"]
+    UU -- "other attributes" --> Upd["update display name / email / externalId<br/>(changed userName = 400 mutability)"]
+    R -- "DELETE /Users/{id}" --> DM{"delete mode"}
+    DM -- "disable" --> Dis
+    DM -- "disable_purge" --> Sch["disable now,<br/>schedule deletion in N days"]
+    DM -- "delete" --> Del["delete account and data"]
+    Sch -. "PurgeJob, date passed,<br/>still disabled" .-> Del
+
+    R -- "POST /Groups" --> GF{"name passes<br/>group filter?"}
+    GF -- "no" --> Stub["remember as ignored stub,<br/>answer normally, nothing in Nextcloud"]
+    GF -- "yes" --> GC["create group (with prefix),<br/>mark managed, set members"]
+    Stub -. "later renamed to<br/>a passing name" .-> GC
+    R -- "PUT / PATCH /Groups/{id}" --> GU["rename (own groups only),<br/>add / remove / replace members<br/>(only accounts SCIM manages)"]
+    R -- "DELETE /Groups/{id}" --> GO{"created by SCIM?"}
+    GO -- "yes" --> GD["delete group<br/>(accounts are kept)"]
+    GO -- "no, allow-listed" --> GR["remove SCIM's accounts,<br/>keep the group"]
+
+    R -- "GET" --> Q["list / filter / fetch,<br/>only what SCIM may see"]
+```
+
+Protected accounts and groups (administrators, `admin`, `protected_groups`) get `403` before any change, and with
+*Only manage accounts and groups that were created through SCIM* on, everything SCIM did not create (or allow-list)
+answers `404`.
+
 ## SCIM support
 
 `GET /ServiceProviderConfig`, `/Users` and `/Groups` with POST, GET (list and single), PUT, PATCH and DELETE.
