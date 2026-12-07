@@ -17,7 +17,7 @@ services:
       retries: 20
       timeout: 5s
   server:
-    image: ghcr.io/goauthentik/server:${AUTHENTIK_TAG:-2026.8.6}
+    image: ghcr.io/goauthentik/server:${AUTHENTIK_TAG:-2026.11.0}
     command: server
     depends_on:
       postgresql:
@@ -30,6 +30,7 @@ services:
       AUTHENTIK_SECRET_KEY: ci-secret-key-not-a-secret-0123456789abcdef
       AUTHENTIK_BOOTSTRAP_PASSWORD: ci-akadmin-pass
       AUTHENTIK_BOOTSTRAP_TOKEN: ${AK_TOKEN:?set AK_TOKEN}
+      AUTHENTIK_WEB__BASE_URL: http://127.0.0.1:9000 # required for automated installs since 2026.11
       AUTHENTIK_DISABLE_UPDATE_CHECK: 'true'
       AUTHENTIK_DISABLE_STARTUP_ANALYTICS: 'true'
       AUTHENTIK_ERROR_REPORTING__ENABLED: 'false'
@@ -39,7 +40,7 @@ services:
       - host.docker.internal:host-gateway
     shm_size: 512mb
   worker:
-    image: ghcr.io/goauthentik/server:${AUTHENTIK_TAG:-2026.8.6}
+    image: ghcr.io/goauthentik/server:${AUTHENTIK_TAG:-2026.11.0}
     command: worker
     depends_on:
       postgresql:
