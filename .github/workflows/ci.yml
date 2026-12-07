@@ -16,6 +16,34 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Changes that only touch documentation or screenshots skip the Nextcloud compatibility tests. Those jobs
+  # are required checks on main, so they still run and report success: skipped at job level, and the matrix
+  # job with its steps skipped (a matrix job skipped as a whole never reports its expanded check names).
+  # Lint, unit tests, info.xml and REUSE always run. Without a usable base to compare with (a release, a new
+  # branch, a force push), everything runs.
+  changes:
+    name: Detect code changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          # A tag push (release) or a new branch has before = 000…0, which git cannot diff: everything runs.
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          code=true
+          if files=$(git diff --name-only "$BASE" HEAD 2>/dev/null) && [ -n "$BASE" ] && [ -n "$files" ]; then
+            if ! grep -qvE '^(README\.md|CHANGELOG\.md|SECURITY\.md|docs/|screenshots/)' <<<"$files"; then
+              code=false
+            fi
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "Compatibility tests: $code" >> "$GITHUB_STEP_SUMMARY"
+
   static:
     name: Lint, unit tests, Psalm (PHP ${{ matrix.php }})
     runs-on: ubuntu-latest
@@ -67,6 +95,7 @@ jobs:
 
   integration:
     name: Nextcloud ${{ matrix.server }} (PHP ${{ matrix.php }}, ${{ matrix.db }})
+    needs: changes
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -77,7 +106,7 @@ jobs:
           - { server: stable35, php: '8.5', db: pgsql }
     services:
       postgres:
-        image: ${{ matrix.db == 'pgsql' && 'postgres:16' || '' }}
+        image: ${{ matrix.db == 'pgsql' && needs.changes.outputs.code == 'true' && 'postgres:16' || '' }}
         env:
           POSTGRES_USER: nextcloud
           POSTGRES_PASSWORD: nextcloud
@@ -86,6 +115,7 @@ jobs:
         options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - name: Checkout Nextcloud server
+        if: needs.changes.outputs.code == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: nextcloud/server
@@ -93,15 +123,19 @@ jobs:
           submodules: true
           path: server
       - name: Checkout app
+        if: needs.changes.outputs.code == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: server/apps/scim_server
-      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+      - name: Set up PHP
+        if: needs.changes.outputs.code == 'true'
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
           php-version: ${{ matrix.php }}
           extensions: ctype, curl, dom, fileinfo, gd, intl, mbstring, openssl, pdo_sqlite, pdo_pgsql, posix, sqlite3, xml, zip
           coverage: none
       - name: Install Nextcloud
+        if: needs.changes.outputs.code == 'true'
         working-directory: server
         run: |
           if [ "${{ matrix.db }}" = pgsql ]; then
@@ -113,10 +147,13 @@ jobs:
           php occ app:enable scim_server
           php occ app:list --enabled | grep scim_server
       - name: Start Nextcloud
+        if: needs.changes.outputs.code == 'true'
         run: NC_DIR=$PWD/server server/apps/scim_server/tests/integration/setup.sh
       - name: End-to-end tests (SCIM requests against the running server)
+        if: needs.changes.outputs.code == 'true'
         run: NC_DIR=$PWD/server SCIM_TEST_DISPOSABLE_INSTANCE=1 server/apps/scim_server/tests/integration/run.sh
       - name: Browser tests and screenshots
+        if: needs.changes.outputs.code == 'true'
         working-directory: server/apps/scim_server/tests/integration
         run: |
           npm install --no-package-lock --no-audit --no-fund --ignore-scripts
@@ -145,6 +182,8 @@ jobs:
   integration-fpm:
     # Production-like: nginx + PHP-FPM instead of PHP's built-in server.
     name: Nextcloud stable35 behind nginx + PHP-FPM
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     env:
       NC_URL: http://127.0.0.1:8080
@@ -218,6 +257,8 @@ jobs:
     # of PHP-FPM, PostgreSQL, Redis. SCIM Server is installed into custom_apps from its release archive,
     # as in the README. This also tests that the Authorization header reaches PHP through Apache.
     name: Nextcloud All-in-One (Docker)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     env:
       ADMIN_PASS: Ci-Aio-Admin-Pass-2026
@@ -302,6 +343,8 @@ jobs:
     # Semi real-world: a real authentik (Docker) pushes users and groups to Nextcloud over SCIM, with the
     # documented setup (user UUID as userName), through authentik's own REST API.
     name: Nextcloud stable35 provisioned by authentik
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     services:
       # PostgreSQL, as a real instance would use: SQLite allows one writer, and authentik sends parallel requests.
