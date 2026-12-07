@@ -55,7 +55,7 @@ eventually() {
 
 echo "Starting authentik..."
 compose up -d
-trap 'rc=$?; [ $rc -eq 0 ] || compose logs --no-color --tail 40 worker 2>&1 | tail -n 60; compose down -v >/dev/null 2>&1 || true' EXIT
+trap 'rc=$?; [ $rc -eq 0 ] || compose logs --no-color --tail 40 server worker 2>&1 | tail -n 100; compose down -v >/dev/null 2>&1 || true' EXIT
 for _ in $(seq 120); do
 	curl -sf -o /dev/null "$AK_URL/-/health/ready/" && ak GET '/core/users/?username=akadmin' >/dev/null 2>&1 && break
 	sleep 3
