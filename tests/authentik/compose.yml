@@ -17,7 +17,7 @@ services:
       retries: 20
       timeout: 5s
   server:
-    image: ghcr.io/goauthentik/server:${AUTHENTIK_TAG:-2026.8.6}
+    image: ghcr.io/goauthentik/server:${AUTHENTIK_TAG:-2026.11.0}
     command: server
     depends_on:
       postgresql:
@@ -39,7 +39,7 @@ services:
       - host.docker.internal:host-gateway
     shm_size: 512mb
   worker:
-    image: ghcr.io/goauthentik/server:${AUTHENTIK_TAG:-2026.8.6}
+    image: ghcr.io/goauthentik/server:${AUTHENTIK_TAG:-2026.11.0}
     command: worker
     depends_on:
       postgresql:

@@ -184,12 +184,12 @@ report=$(for label in "${labels[@]}"; do
 		| {step: $l, runs: ($v | length), timeouts: $t, min_ms: $v[0], median_ms: $v[(($v | length) / 2 | floor)], max_ms: $v[-1], samples_ms: $v}'
 done | jq -s 'sort_by(.step)')
 nc_version=$(occ status --output=json | jq -r .versionstring)
-meta=$(jq -nc --arg ak "${AUTHENTIK_TAG:-2026.8.6}" --arg nc "$nc_version" --arg app "$(php -r 'echo simplexml_load_file("'"$HERE"'/../../appinfo/info.xml")->version;')" --argjson n "$N" \
+meta=$(jq -nc --arg ak "${AUTHENTIK_TAG:-2026.11.0}" --arg nc "$nc_version" --arg app "$(php -r 'echo simplexml_load_file("'"$HERE"'/../../appinfo/info.xml")->version;')" --argjson n "$N" \
 	'{authentik: $ak, nextcloud: $nc, scim_server: $app, runs_per_step: $n, polling_interval_ms: 100}')
 jq -n --argjson meta "$meta" --argjson steps "$report" '{meta: $meta, steps: $steps}' > "${TIMINGS_JSON:-timings.json}"
 table=$(jq -r '.steps[] | "| \(.step) | \(.runs) | \(.timeouts) | \(.min_ms) | \(.median_ms) | \(.max_ms) |"' "${TIMINGS_JSON:-timings.json}")
 summary=$(printf '### Provisioning latency: authentik %s -> Nextcloud %s (SCIM Server %s)\n\n| Step | Runs | Not within 60 s | Min (ms) | Median (ms) | Max (ms) |\n|---|---|---|---|---|---|\n%s\n\nGroup membership is synced by authentik in a second step; when the account is not synced yet at that moment, authentik leaves it to a later sync, hence the spread and the occasional timeout. End to end, from the authentik API call to the change being visible in Nextcloud, polled every 100 ms. One shared GitHub runner, one change at a time (idle system); numbers vary between runs. Raw samples: the `timings` artifact.\n' \
-	"${AUTHENTIK_TAG:-2026.8.6}" "$nc_version" "$(jq -r .meta.scim_server "${TIMINGS_JSON:-timings.json}")" "$table")
+	"${AUTHENTIK_TAG:-2026.11.0}" "$nc_version" "$(jq -r .meta.scim_server "${TIMINGS_JSON:-timings.json}")" "$table")
 echo; echo "$summary"
 [ -z "${GITHUB_STEP_SUMMARY:-}" ] || echo "$summary" >> "$GITHUB_STEP_SUMMARY"
 
