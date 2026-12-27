@@ -42,12 +42,8 @@ class GroupService {
 	public function toScim(IGroup $group): array {
 		$row = $this->store->groupRow($group->getGID());
 		$members = [];
-		// ponytail: one lookup per member; batch if groups with thousands of members matter
-		foreach ($group->getUsers() as $u) {
-			if (!$this->userVisible($u->getUID())) {
-				continue;
-			}
-			$members[] = ['value' => $this->store->userRow($u->getUID())['scim_id'], 'display' => $u->getDisplayName()];
+		foreach ($this->members($group) as [$u, $id]) {
+			$members[] = ['value' => $id, 'display' => $u->getDisplayName()];
 		}
 		$res = [
 			'schemas' => [self::SCHEMA],
@@ -71,6 +67,28 @@ class GroupService {
 			return $this->stub($gid);
 		}
 		return $this->toScim($this->find($scimId));
+	}
+
+	/**
+	 * The members SCIM may see, with their SCIM ids. A few queries whatever the size of the group: every group
+	 * request ends here, and IGroup::getUsers() would load each account separately.
+	 * @return array<array{0:IUser,1:string}> by uid
+	 */
+	private function members(IGroup $group): array {
+		$users = [];
+		foreach ($group->searchUsers('') as $u) {
+			$users[$u->getUID()] = $u;
+		}
+		$rows = array_column($this->store->userRows('uid', array_map('strval', array_keys($users))), null, 'uid');
+		$managedOnly = $this->settings->managedOnly();
+		$out = [];
+		foreach ($users as $uid => $u) {
+			$row = $rows[$uid] ?? ($managedOnly ? null : $this->store->userRow((string)$uid)); // seen for the first time: adopted
+			if ($row !== null && ($row['managed'] || !$managedOnly)) {
+				$out[$uid] = [$u, $row['scim_id']];
+			}
+		}
+		return $out;
 	}
 
 	/**
@@ -101,18 +119,41 @@ class GroupService {
 		return $gid !== null && $this->store->ignoredGroupRow($gid) !== null ? $gid : null;
 	}
 
-	/** A previously excluded group got a name that passes the filter: create it for real, keeping its SCIM id. */
-	private function promote(string $gid, string $name, array $body): IGroup {
-		$this->resolve(Patch::memberIds($body['members'] ?? []));
-		$group = $this->groups->createGroup($this->prefixed($name));
+	/** The bookkeeping key of an excluded group. */
+	private static function stubKey(string $full): string {
+		return mb_substr($full, 0, 64);
+	}
+
+	/**
+	 * Refuse a name that another group already has. Nextcloud's createGroup() returns an existing group instead of
+	 * failing, so without this check a request could take over any group, `admin` included.
+	 */
+	private function assertNameFree(string $name, ?IGroup $self = null, ?string $stub = null): void {
+		$full = $this->prefixed($name);
+		if (mb_strlen($full) > 255) {
+			throw new ScimException(400, 'displayName is longer than 255 characters', 'invalidValue');
+		}
+		$other = $this->byName($full) ?? ($self === null ? $this->groups->get($full) : null); // a new group also needs a free group id
+		$key = self::stubKey($full);
+		if (($other !== null && $other->getGID() !== $self?->getGID()) || ($key !== $stub && $this->store->ignoredGroupRow($key) !== null)) {
+			throw new ScimException(409, "Group $name already exists", 'uniqueness');
+		}
+	}
+
+	/** Create the Nextcloud group; the caller has checked the name with assertNameFree(). */
+	private function make(string $name): IGroup {
+		$full = $this->prefixed($name);
+		try {
+			$group = $this->groups->createGroup($full);
+		} catch (\Throwable $e) { // a parallel request created it first
+			if ($this->byName($full) !== null) {
+				throw new ScimException(409, "Group $name already exists", 'uniqueness');
+			}
+			throw $e;
+		}
 		if (!$group instanceof IGroup) {
 			throw new ScimException(400, "Cannot create group $name", 'invalidValue');
 		}
-		$this->store->deleteGroupRow($group->getGID()); // a stale row of the same name must not clash
-		$this->store->moveGroupRow($gid, $group->getGID());
-		$this->store->setGroupManaged($group->getGID());
-		$this->setExternalId($group, $body);
-		$this->syncMembers($group, Patch::memberIds($body['members'] ?? []));
 		return $group;
 	}
 
@@ -126,7 +167,7 @@ class GroupService {
 				'externalid' => ($gid = $this->store->gidByExternalId($f[1])) !== null ? $this->groups->get($gid) : null,
 				default => throw new ScimException(400, "Cannot filter on $f[0]", 'invalidFilter'),
 			};
-			$stubGid = $f[0] === 'displayname' ? mb_substr($this->prefixed($f[1]), 0, 64) : $this->store->gidByExternalId($f[1]);
+			$stubGid = $f[0] === 'displayname' ? self::stubKey($this->prefixed($f[1])) : $this->store->gidByExternalId($f[1]);
 			$all = $group !== null ? ($this->groupVisible($group->getGID()) ? [$group] : [])
 				: ($stubGid !== null && $this->store->ignoredGroupRow($stubGid) !== null ? [$stubGid] : []);
 		} elseif ($this->settings->managedOnly()) {
@@ -149,78 +190,82 @@ class GroupService {
 		if (!is_string($name) || trim($name) === '') {
 			throw new ScimException(400, 'displayName is required', 'invalidValue');
 		}
-		$full = $this->prefixed($name);
-		if ($this->byName($full) !== null) {
-			throw new ScimException(409, "Group $name already exists", 'uniqueness');
-		}
-		if ($this->store->ignoredGroupRow(mb_substr($full, 0, 64)) !== null) {
-			throw new ScimException(409, "Group $name already exists", 'uniqueness');
-		}
+		$this->assertNameFree($name);
 		$this->assertExternalIdFree($body['externalId'] ?? null, null);
 		if (!$this->settings->groupAllowed($name)) {
-			$gid = mb_substr($full, 0, 64);
+			$gid = self::stubKey($this->prefixed($name));
 			$this->store->setGroupIgnored($gid, true);
-			$this->setExternalId(null, $body, $gid);
+			$this->setExternalId($gid, $body);
 			return $this->stub($gid);
 		}
-		$this->resolve(Patch::memberIds($body['members'] ?? [])); // fail before creating, not after: no empty groups left behind
-		try {
-			$group = $this->groups->createGroup($full);
-		} catch (\Throwable $e) { // a parallel request created it first
-			if ($this->byName($full) !== null) {
-				throw new ScimException(409, "Group $name already exists", 'uniqueness');
-			}
-			throw $e;
-		}
-		if (!$group instanceof IGroup) {
-			throw new ScimException(400, "Cannot create group $name", 'invalidValue');
-		}
+		$members = $this->resolve(Patch::memberIds($body['members'] ?? [])); // fail before creating, not after: no empty groups left behind
+		$group = $this->make($name);
 		$this->store->setGroupManaged($group->getGID());
-		$this->setExternalId($group, $body);
-		$this->syncMembers($group, Patch::memberIds($body['members'] ?? []));
+		$this->setExternalId($group->getGID(), $body);
+		$this->syncMembers($group, $members);
 		return $this->toScim($group);
 	}
 
 	public function replace(string $scimId, array $body): array {
-		if (($gid = $this->stubGid($scimId)) !== null) {
-			$name = is_string($body['displayName'] ?? null) ? $body['displayName'] : $this->plain($gid);
-			if ($this->settings->groupAllowed($name)) {
-				return $this->toScim($this->promote($gid, $name, $body));
-			}
-			$this->setExternalId(null, $body, $gid);
-			return $this->stub($gid);
+		$name = is_string($body['displayName'] ?? null) && trim($body['displayName']) !== '' ? $body['displayName'] : null;
+		if ($name === null && ($gid = $this->stubGid($scimId)) !== null) {
+			$name = $this->plain($gid); // the filter may have changed since
 		}
-		$group = $this->find($scimId);
-		$this->guardAdmin($group);
-		if (is_string($body['displayName'] ?? null) && $body['displayName'] !== '' && !$this->foreign($group)) {
-			$this->rename($group, $this->prefixed($body['displayName']));
-		}
-		$this->setExternalId($group, $body);
-		if (array_key_exists('members', $body)) {
-			$this->syncMembers($group, Patch::memberIds($body['members']));
-		}
-		return $this->toScim($group);
+		return $this->update($scimId, $name, $body, array_key_exists('members', $body) ? [['replace', Patch::memberIds($body['members'])]] : []);
 	}
 
 	public function patch(string $scimId, array $body): array {
-		if (($gid = $this->stubGid($scimId)) !== null) {
-			$name = Patch::groupChanges($body)['displayName'];
-			if ($name !== null && $this->settings->groupAllowed($name)) {
-				return $this->toScim($this->promote($gid, $name, []));
+		$changes = Patch::groupChanges($body);
+		$name = $changes['displayName'] !== null && trim($changes['displayName']) !== '' ? $changes['displayName'] : null;
+		return $this->update($scimId, $name, $changes, $changes['members']);
+	}
+
+	/**
+	 * Everything is checked before the first write, so a refused request changes nothing.
+	 * @param array $body only read for externalId
+	 * @param list<array{0:string,1:list<string>}> $memberOps
+	 */
+	private function update(string $scimId, ?string $name, array $body, array $memberOps): array {
+		$stub = $this->stubGid($scimId);
+		$group = null;
+		if ($stub === null) {
+			$group = $this->find($scimId);
+			$this->guardAdmin($group);
+			if ($name !== null && ($this->foreign($group) || $group->getDisplayName() === $this->prefixed($name))) {
+				$name = null; // keeps its name
 			}
+		}
+		$this->assertExternalIdFree($body['externalId'] ?? null, $stub ?? $group?->getGID());
+		$excluded = $stub !== null && ($name === null || !$this->settings->groupAllowed($name));
+		$gid = $name === null ? $stub : self::stubKey($this->prefixed($name));
+		if ($name !== null && !($excluded && $gid === $stub)) { // still excluded under the same name: nothing to clash with
+			$this->assertNameFree($name, $group, $stub);
+		}
+		if ($excluded) {
+			if ($gid !== $stub) {
+				$this->store->moveGroupRow($stub, $gid, true);
+			}
+			$this->setExternalId($gid, $body);
 			return $this->stub($gid);
 		}
-		$group = $this->find($scimId);
-		$this->guardAdmin($group);
-		$changes = Patch::groupChanges($body);
-		if ($changes['displayName'] !== null && !$this->foreign($group)) {
-			$this->rename($group, $this->prefixed($changes['displayName']));
+		// Removing an account that no longer exists is already done; only adding an unknown one is an error.
+		$ops = array_map(fn (array $o) => [$o[0], $this->resolve($o[1], $o[0] === 'remove')], $memberOps);
+		if ($group === null) { // an excluded group got a name that passes the filter: create it for real, keeping its SCIM id
+			$group = $this->make((string)$name);
+			if ($group->getGID() !== $stub) {
+				$this->store->deleteGroupRow($group->getGID()); // a stale row of the same name must not clash
+			}
+			$this->store->moveGroupRow((string)$stub, $group->getGID());
+			$this->store->setGroupManaged($group->getGID());
+		} elseif ($name !== null) {
+			$group->setDisplayName($this->prefixed($name)); // the group id stays what it was
 		}
-		foreach ($changes['members'] as [$op, $ids]) {
+		$this->setExternalId($group->getGID(), $body);
+		foreach ($ops as [$op, $users]) {
 			match ($op) {
-				'add' => $this->addMembers($group, $ids),
-				'remove' => $this->removeMembers($group, $ids),
-				default => $this->syncMembers($group, $ids),
+				'add' => $this->addMembers($group, $users),
+				'remove' => $this->removeMembers($group, $users),
+				default => $this->syncMembers($group, $users),
 			};
 		}
 		return $this->toScim($group);
@@ -235,15 +280,15 @@ class GroupService {
 		$this->guardAdmin($group);
 		$gid = $group->getGID();
 		if ($this->foreign($group)) {
-			foreach ($group->getUsers() as $u) { // only the accounts SCIM manages leave; the group and its other members stay
-				if ($this->userVisible($u->getUID())) {
-					$group->removeUser($u);
-				}
+			foreach ($this->members($group) as [$u]) { // only the accounts SCIM manages leave; the group and its other members stay
+				$group->removeUser($u);
 			}
 			$this->store->deleteGroupRow($gid);
 			return;
 		}
-		$group->delete(); // removes memberships only, never accounts or files
+		if (!$group->delete()) { // removes memberships only, never accounts or files
+			throw new ScimException(403, "Nextcloud refuses to delete group $gid");
+		}
 		$this->store->deleteGroupRow($gid);
 	}
 
@@ -256,10 +301,13 @@ class GroupService {
 		return $group;
 	}
 
-	/** Lookup by display name (which is the group id unless renamed). */
+	/**
+	 * Lookup by the name the group has now. The group id is normally that name, but stays the old name when SCIM
+	 * renames a group: then it no longer counts, or the IdP would take the renamed group for a new one of the old name.
+	 */
 	private function byName(string $name): ?IGroup {
 		$g = $this->groups->get($name);
-		if ($g !== null) {
+		if ($g !== null && (strcasecmp($g->getDisplayName(), $name) === 0 || !$this->store->groupRow($g->getGID())['managed'])) {
 			return $g;
 		}
 		foreach ($this->groups->search($name) as $g) {
@@ -270,18 +318,9 @@ class GroupService {
 		return null;
 	}
 
-	private function rename(IGroup $group, string $name): void {
-		if ($group->getDisplayName() !== $name) {
-			$group->setDisplayName($name); // the group id stays what it was
-		}
-	}
-
-	private function setExternalId(?IGroup $group, array $body, ?string $gid = null): void {
-		$gid ??= $group?->getGID();
-		if ($gid !== null && array_key_exists('externalId', $body)) {
-			$ext = is_string($body['externalId']) && $body['externalId'] !== '' ? $body['externalId'] : null;
-			$this->assertExternalIdFree($ext, $gid);
-			$this->store->setGroupExternalId($gid, $ext);
+	private function setExternalId(string $gid, array $body): void {
+		if (array_key_exists('externalId', $body)) {
+			$this->store->setGroupExternalId($gid, is_string($body['externalId']) && $body['externalId'] !== '' ? $body['externalId'] : null);
 		}
 	}
 
@@ -297,49 +336,49 @@ class GroupService {
 		}
 	}
 
-	/** @param list<string> $scimIds */
-	private function resolve(array $scimIds): array {
+	/**
+	 * @param list<string> $scimIds
+	 * @return array<IUser> by uid
+	 */
+	private function resolve(array $scimIds, bool $skipUnknown = false): array {
+		$rows = array_column($this->store->userRows('scim_id', $scimIds), null, 'scim_id');
+		$managedOnly = $this->settings->managedOnly();
 		$out = [];
 		foreach ($scimIds as $id) {
-			$uid = $this->store->uidByScimId($id);
-			$user = $uid === null ? null : $this->users->get($uid);
-			if ($user === null || !$this->userVisible($user->getUID())) {
+			$row = $rows[$id] ?? null;
+			$user = $row === null || ($managedOnly && !$row['managed']) ? null : $this->users->get($row['uid']);
+			if ($user !== null) {
+				$out[$user->getUID()] = $user;
+			} elseif (!$skipUnknown) {
 				throw new ScimException(400, "Unknown member $id: no such account was created through SCIM (sync users before groups, or switch off \"only manage accounts and groups created through SCIM\" so existing accounts can be adopted)", 'invalidValue');
 			}
-			$out[$user->getUID()] = $user;
 		}
 		return $out;
 	}
 
-	private function addMembers(IGroup $group, array $ids): void {
-		foreach ($this->resolve($ids) as $user) {
-			if (!$group->inGroup($user)) {
-				$group->addUser($user);
-			}
+	/** @param array<IUser> $users */
+	private function addMembers(IGroup $group, array $users): void {
+		foreach ($users as $user) {
+			$group->addUser($user); // does nothing for a member
 		}
 	}
 
-	private function removeMembers(IGroup $group, array $ids): void {
-		foreach ($this->resolve($ids) as $user) {
+	/** @param array<IUser> $users */
+	private function removeMembers(IGroup $group, array $users): void {
+		foreach ($users as $user) {
 			if ($group->inGroup($user)) {
 				$group->removeUser($user);
 			}
 		}
 	}
 
-	private function syncMembers(IGroup $group, array $ids): void {
-		$want = $this->resolve($ids);
-		foreach ($group->getUsers() as $u) {
-			// Members that SCIM cannot see (added in Nextcloud, not created through SCIM) are left alone.
-			if (!isset($want[$u->getUID()]) && $this->userVisible($u->getUID())) {
-				$group->removeUser($u);
-			}
+	/** @param array<IUser> $want by uid */
+	private function syncMembers(IGroup $group, array $want): void {
+		$current = $this->members($group); // members that SCIM cannot see (added in Nextcloud) are left alone
+		foreach (array_diff_key($current, $want) as [$u]) {
+			$group->removeUser($u);
 		}
-		$this->addMembers($group, $ids);
-	}
-
-	private function userVisible(string $uid): bool {
-		return !$this->settings->managedOnly() || $this->store->userRow($uid)['managed'];
+		$this->addMembers($group, array_diff_key($want, $current));
 	}
 
 	private function groupVisible(string $gid): bool {

@@ -69,6 +69,9 @@ class ScimMiddleware extends Middleware {
 			// A busy database (SQLite allows one writer, or a deadlock) is temporary: authentik and others retry on 503.
 			$exception = new ScimException(503, 'The database is busy, try again');
 		}
+		if ($controller instanceof ScimController && $exception instanceof \OCP\DB\Exception && $exception->getReason() === \OCP\DB\Exception::REASON_UNIQUE_CONSTRAINT_VIOLATION) {
+			$exception = new ScimException(409, 'A parallel request already used this value', 'uniqueness'); // e.g. the same externalId
+		}
 		if (!$controller instanceof ScimController || !$exception instanceof ScimException) {
 			throw $exception;
 		}

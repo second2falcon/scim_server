@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+**Security**
+
+- A group that the group filter kept out of Nextcloud could be renamed by the identity provider (or a token holder) to the name of an existing group, and then took it over: with a filter that lets the name through, its members ended up in that Nextcloud group, even in `admin` with the administrator protection on. This is now refused with `409`.
+
+**Faster**
+
+- Group requests no longer look up every member separately. Adding one member to a group of 1,000 takes about 40 ms instead of 700 ms, with 5,000 members 55 ms instead of 4 s (measured on PostgreSQL).
+- README: why new accounts can wait for hours for their groups with authentik, and how to shorten that.
+
+**Fixed**
+
+- A refused request (for example an invalid email address) no longer leaves a half-created account or half-applied changes behind.
+- Display names longer than 64 characters gave a server error and left an account behind; they are cut now. Group names longer than 255 characters get `400`.
+- PATCH: a new first or last name alone no longer replaces the whole display name; a single email or member sent as an object instead of a list no longer clears the email or the group; `externalId` of groups is stored; attributes with digits or underscores in their name are ignored instead of refused; attributes of schema extensions are never mistaken for core ones; removing a member that no longer exists succeeds.
+- An excluded group keeps its SCIM id when the filter allows it later, keeps the members sent in the same PATCH, and follows renames while excluded.
+- After a rename, looking a group up by its old name no longer returns it (an identity provider could merge two groups that way), and a group cannot be renamed to a name that is taken (`409`).
+- authentik could not sync more than 1,000 members at once (`413`); the server now tells it to split such requests.
+- When Nextcloud fails to delete an account, the bookkeeping is kept and the deletion is reported or tried again; one such account no longer blocks other scheduled deletions.
+- Two parallel requests with the same `externalId` get `409` instead of a server error; `count=0` with a filter returns no resources.
+
 ## 0.2.0
 
 First release. This app was written entirely with AI (Claude Code) and is tested by hand and by automated tests, see the README.

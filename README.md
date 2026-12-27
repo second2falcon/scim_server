@@ -281,17 +281,28 @@ Filters: `userName eq`, `externalId eq` (users), `displayName eq`, `externalId e
 PATCH: `add`/`replace`/`remove` on `active`, `displayName`, `externalId`, `emails`, `name.*` and group `members` (including
 `members[value eq "id"]` paths and Entra's capitalised operations). Not supported: bulk, sort, ETags, password changes,
 `/Schemas` and `/ResourceTypes`, enterprise extension. Nextcloud has a single display name, so `name.givenName`/`familyName`
-only feed it. Renaming a group changes its display name; its Nextcloud group id stays.
+only feed it (cut at 64 characters, Nextcloud's limit); a PATCH with only one of the two leaves it alone. Renaming a group
+changes its display name; its Nextcloud group id stays, so its old name cannot be used for a new group. One request can
+carry at most 1000 operations or members.
 `userName` cannot be changed (SCIM answers `mutability`).
 
 ## How fast is provisioning?
 
-CI measures it on every run: a real authentik (Docker) pushes changes to Nextcloud over SCIM, and the job
+For every release CI measures it: a real authentik (Docker) pushes changes to Nextcloud over SCIM, and the job
 *Nextcloud stable35 provisioned by authentik* times how long it takes from the authentik API call until the change is visible
 in Nextcloud: account created (and in its group), account deactivated, account deleted. The numbers (median, min, max of 5
-runs per step) are in that job's summary on the Actions page, and the raw samples are in its `timings` artifact, so anyone can
-inspect them. They are end-to-end latencies of an idle system on a shared GitHub runner, polled every 100 ms. Most of the time
-is authentik's own worker queue, not this app; real instances will differ.
+runs per step) are in that job's summary on the release's Actions page, and the raw samples are in its `timings` artifact.
+They are end-to-end latencies of an idle system on a shared GitHub runner, polled every 100 ms; real instances will differ.
+To measure it yourself, run `tests/authentik/run.sh` with `TIMING=1`.
+
+**A new account can be missing from its groups for up to four hours with authentik.** Accounts themselves arrive in about a
+second, and so does adding an account that is already in Nextcloud to a group. But when a user is created together with a group
+membership, authentik (seen with 2026.11) starts the account sync and the membership sync at the same moment; the membership
+sync does not find the account yet and skips it without sending Nextcloud anything. Likewise, a user who comes into the
+application's scope by joining a group gets no account at that moment. Both are put right by authentik's next full sync,
+which runs every four hours by default. To shorten the wait, give the provider's sync schedule in authentik a shorter
+interval, for example `*/15 * * * *`; saving the group in authentik also sends missing members at once. A full sync sends
+every user again, changed or not, so do not make it too frequent with thousands of users.
 
 ## Security
 

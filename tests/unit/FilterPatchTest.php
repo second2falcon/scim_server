@@ -95,4 +95,22 @@ class FilterPatchTest extends TestCase {
 		$this->expectException(ScimException::class);
 		Patch::parse(['Operations' => [['op' => 'move', 'path' => 'x']]]);
 	}
+
+	public function testSingleValueInsteadOfAList(): void {
+		$op = fn (string $path) => ['Operations' => [['op' => 'add', 'path' => $path, 'value' => ['value' => 'x']]]];
+		$this->assertSame([['value' => 'x']], Patch::userAttrs($op('emails'))['emails']);
+		$this->assertSame([['add', ['x']]], Patch::groupChanges($op('members'))['members']);
+	}
+
+	public function testUnknownAndExtensionAttributesAreIgnored(): void {
+		$this->assertSame(['displayName' => 'X'], Patch::userAttrs(['Operations' => [
+			['op' => 'add', 'value' => ['displayName' => 'X', 'extension_attr1' => 'y', 'urn:example:ext:2.0:User:active' => 'False']],
+			['op' => 'replace', 'path' => 'addresses[type eq "work" and primary eq true].locality', 'value' => 'z'],
+		]]));
+	}
+
+	public function testGroupExternalId(): void {
+		$c = Patch::groupChanges(['Operations' => [['op' => 'replace', 'value' => ['displayName' => 'S', 'externalId' => 'e']]]]);
+		$this->assertSame('e', $c['externalId']);
+	}
 }

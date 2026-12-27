@@ -10,6 +10,7 @@ declare(strict_types=1);
 namespace OCA\ScimServer\Controller;
 
 use OCA\ScimServer\Service\GroupService;
+use OCA\ScimServer\Service\Patch;
 use OCA\ScimServer\Service\ScimException;
 use OCA\ScimServer\Service\UserService;
 use OCP\AppFramework\Controller;
@@ -61,7 +62,8 @@ class ScimController extends Controller {
 		return $this->json([
 			'schemas' => ['urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig'],
 			'patch' => ['supported' => true],
-			'bulk' => ['supported' => false, 'maxOperations' => 0, 'maxPayloadSize' => 0],
+			// authentik splits its PATCH requests by maxOperations, also without bulk support: 0 would mean "no limit".
+			'bulk' => ['supported' => false, 'maxOperations' => Patch::MAX, 'maxPayloadSize' => 0],
 			'filter' => ['supported' => true, 'maxResults' => UserService::MAX],
 			'changePassword' => ['supported' => false],
 			'sort' => ['supported' => false],

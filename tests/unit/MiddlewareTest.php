@@ -35,4 +35,10 @@ class MiddlewareTest extends TestCase {
 		$this->expectException(\OCP\DB\Exception::class);
 		$this->middleware()->afterException($this->createMock(ScimController::class), 'createUser', new \OCP\DB\Exception('syntax error'));
 	}
+
+	public function testAUniqueValueTakenByAParallelRequestIsAConflict(): void {
+		$e = $this->createMock(\OCP\DB\Exception::class);
+		$e->method('getReason')->willReturn(\OCP\DB\Exception::REASON_UNIQUE_CONSTRAINT_VIOLATION);
+		$this->assertSame(409, $this->middleware()->afterException($this->createMock(ScimController::class), 'patchUser', $e)->getStatus());
+	}
 }

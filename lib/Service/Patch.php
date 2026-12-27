@@ -49,18 +49,20 @@ class Patch {
 	}
 
 	private static function entry(string $op, string $path, mixed $value): array {
-		if (str_starts_with($path, 'urn:')) {
-			$path = substr($path, (int)strrpos($path, ':') + 1);
+		$path = preg_replace('/^urn:ietf:params:scim:schemas:core:2\.0:(?:User|Group):/i', '', $path);
+		if (stripos($path, 'urn:') === 0) { // an extension's attribute is never a core one, even with the same name
+			return ['op' => $op, 'attr' => '', 'sub' => null, 'filter' => null, 'value' => $value];
 		}
 		// attr, attr.sub, attr[filter], attr[filter].sub
-		if (!preg_match('/^([A-Za-z]+)(?:\[(.*)\])?(?:\.([A-Za-z]+))?$/', $path, $m)) {
+		if (!preg_match('/^([A-Za-z$][\w$-]*)(?:\[(.*)\])?(?:\.([A-Za-z$][\w$-]*))?$/', $path, $m)) {
 			throw new ScimException(400, "Unsupported path $path", 'invalidPath');
 		}
 		return [
 			'op' => $op,
 			'attr' => strtolower($m[1]),
 			'sub' => isset($m[3]) ? strtolower($m[3]) : null,
-			'filter' => ($m[2] ?? '') !== '' ? Filter::parse($m[2]) : null,
+			// Only members are selected by filter; `emails[type eq "work" and primary eq true]` need not be understood.
+			'filter' => ($m[2] ?? '') !== '' && strtolower($m[1]) === 'members' ? Filter::parse($m[2]) : null,
 			'value' => $value,
 		];
 	}
@@ -90,7 +92,7 @@ class Patch {
 					if ($o['sub'] !== null) {
 						$attrs['name'][self::nameKey($o['sub'])] = $remove ? null : $o['value'];
 					} elseif (is_array($o['value'])) {
-						$attrs['name'] = ($attrs['name'] ?? []) + $o['value'];
+						$attrs['name'] = array_merge($attrs['name'] ?? [], $o['value']); // the last operation wins
 					}
 					break;
 				case 'emails':
@@ -99,7 +101,7 @@ class Patch {
 					} elseif ($o['sub'] === 'value') { // emails[type eq "work"].value
 						$attrs['emails'] = [['value' => $o['value'], 'primary' => true]];
 					} elseif (is_array($o['value'])) {
-						$attrs['emails'] = $o['value'];
+						$attrs['emails'] = self::values($o['value']);
 					}
 					break;
 				default:
@@ -114,14 +116,16 @@ class Patch {
 	}
 
 	/**
-	 * Reduce group operations to an ordered member change list plus an optional new displayName.
-	 * @return array{displayName:?string,members:list<array{0:string,1:list<string>}>}
+	 * Reduce group operations to an ordered member change list plus an optional new displayName and externalId (only present when changed).
+	 * @return array{displayName:?string,externalId?:mixed,members:list<array{0:string,1:list<string>}>}
 	 */
 	public static function groupChanges(array $body): array {
 		$res = ['displayName' => null, 'members' => []];
 		foreach (self::parse($body) as $o) {
 			if ($o['attr'] === 'displayname' && $o['op'] !== 'remove' && is_string($o['value'])) {
 				$res['displayName'] = $o['value'];
+			} elseif ($o['attr'] === 'externalid') {
+				$res['externalId'] = $o['op'] === 'remove' ? null : $o['value'];
 			} elseif ($o['attr'] === 'members') {
 				$ids = $o['filter'] !== null && $o['filter'][0] === 'value'
 					? [$o['filter'][1]]
@@ -136,13 +140,18 @@ class Patch {
 		return $res;
 	}
 
+	/** A multi-valued attribute: clients may send a single value as a bare object instead of a list of one. */
+	private static function values(array $value): array {
+		return array_key_exists('value', $value) ? [$value] : $value;
+	}
+
 	/** @return list<string> */
 	public static function memberIds(mixed $members): array {
 		$ids = [];
 		if (is_array($members) && count($members) > self::MAX) {
 			throw new ScimException(413, 'Too many members in one request, at most ' . self::MAX);
 		}
-		foreach (is_array($members) ? $members : [] as $m) {
+		foreach (is_array($members) ? self::values($members) : [] as $m) {
 			if (is_array($m) && is_string($m['value'] ?? null)) {
 				$ids[] = $m['value'];
 			}

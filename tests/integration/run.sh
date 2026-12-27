@@ -107,7 +107,27 @@ req POST /Groups '{"displayName":"nc-staff"}'; expect "matching group is created
 req PUT "/Groups/$XG" "{\"displayName\":\"nc-everyone\",\"members\":[{\"value\":\"$UID_ANN\"}]}"; field "renaming to a matching name creates it, same id" .id "$XG"
 [[ "$(occ group:list --output=json | jq -r '.["nc-everyone"] | join(",")')" == "ann" ]] && ok "promoted group has its members" || bad "promoted group has its members" ""
 req DELETE "/Groups/$XG"; expect "delete promoted group" 204
+# an excluded group must not take over an existing one, whatever the filter lets through
+req POST /Groups '{"displayName":"takeover"}'; TG=$(jq -r .id <<<"$BODY")
+req POST /Groups '{"displayName":"samename"}'; SG=$(jq -r .id <<<"$BODY")
 occ config:app:set scim_server group_regex --value='' >/dev/null
+req PUT "/Groups/$TG" "{\"displayName\":\"admin\",\"members\":[{\"value\":\"$UID_ANN\"}]}"; expect "excluded group cannot be renamed to admin" 409
+[[ $(occ group:list --output=json | jq '.admin | index("ann")') == null ]] && ok "and nobody joins admin" || bad "and nobody joins admin" ""
+req PUT "/Groups/$SG" '{"displayName":"samename"}'; field "a group the filter now allows keeps its SCIM id" .id "$SG"
+req DELETE "/Groups/$TG"; req DELETE "/Groups/$SG"
+occ config:app:set scim_server group_regex --value='' >/dev/null
+
+# --- refused requests change nothing, and unusual but valid ones work
+req POST /Users '{"userName":"halfway","emails":[{"value":"nope"}]}'; expect "invalid email is refused" 400
+[[ $(occ user:list --output=json | jq 'has("halfway")') == false ]] && ok "and leaves no account behind" || bad "and leaves no account behind" ""
+req POST /Users "{\"userName\":\"longname\",\"displayName\":\"$(printf 'x%.0s' {1..70})\"}"; expect "a very long display name is accepted" 201
+req PATCH "/Users/$UID_ANN" '{"Operations":[{"op":"replace","path":"name.familyName","value":"Jones"}]}'; field "a new surname alone does not cut the display name" .displayName "Ann Bee"
+req POST /Groups "{\"displayName\":\"before\",\"members\":[{\"value\":\"$UID_ANN\"}]}"; RG=$(jq -r .id <<<"$BODY")
+req PATCH "/Groups/$RG" "{\"Operations\":[{\"op\":\"add\",\"path\":\"members\",\"value\":{\"value\":\"$UID_BOB\"}},{\"op\":\"remove\",\"path\":\"members[value eq \\\"00000000-0000-4000-8000-000000000000\\\"]\"},{\"op\":\"replace\",\"value\":{\"displayName\":\"after\",\"externalId\":\"ext-g\"}}]}"
+expect "group patch: single member, unknown member removed, rename, externalId" 200; field "both members" '.members|length' 2; field "externalId stored" .externalId ext-g
+req GET '/Groups?filter=displayName%20eq%20%22before%22'; field "a renamed group is not found by its old name" .totalResults 0
+req GET '/Groups?filter=displayName%20eq%20%22after%22'; field "but by its new one" '.Resources[0].id' "$RG"
+req DELETE "/Groups/$RG"
 
 # --- deprovisioning modes
 occ config:app:set scim_server delete_mode --value=disable >/dev/null

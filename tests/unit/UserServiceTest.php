@@ -22,6 +22,7 @@ use OCP\Mail\IMailer;
 use OCP\Security\ISecureRandom;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
+use Psr\Log\LoggerInterface;
 
 class UserServiceTest extends TestCase {
 	private IUserManager&MockObject $um;
@@ -42,7 +43,7 @@ class UserServiceTest extends TestCase {
 		$this->store->method('userRow')->willReturn(['scim_id' => 'sid', 'external_id' => null, 'created_at' => 1, 'pending_delete_at' => null, 'managed' => false]);
 		$mailer = $this->createMock(IMailer::class);
 		$mailer->method('validateMailAddress')->willReturnCallback(fn (string $m) => str_contains($m, '@'));
-		$this->svc = new UserService($this->um, $this->gm, $this->store, $this->settings, $time, $random, $this->createMock(IURLGenerator::class), $mailer);
+		$this->svc = new UserService($this->um, $this->gm, $this->store, $this->settings, $time, $random, $this->createMock(IURLGenerator::class), $mailer, $this->createMock(LoggerInterface::class));
 	}
 
 	private function user(string $uid = 'ann', bool $enabled = true): IUser&MockObject {
@@ -123,7 +124,7 @@ class UserServiceTest extends TestCase {
 		$u = $this->user();
 		$this->gm->method('isAdmin')->willReturn(false);
 		$this->settings->method('deleteMode')->willReturn('delete');
-		$u->expects($this->once())->method('delete');
+		$u->expects($this->once())->method('delete')->willReturn(true);
 		$this->store->expects($this->once())->method('deleteUserRow')->with('ann');
 		$this->svc->delete('sid');
 	}
@@ -224,7 +225,10 @@ class UserServiceTest extends TestCase {
 
 	public function testPurgeOnlyDisabledAccountsPastDeadline(): void {
 		$this->settings->method('deleteMode')->willReturn('disable_purge');
-		$this->store->method('duePurges')->with(1000)->willReturn(['off', 'back', 'boss', 'gone']);
+		$this->store->method('duePurges')->with(1000)->willReturn(['stuck', 'off', 'back', 'boss', 'gone']);
+		$stuck = $this->createMock(IUser::class); // fails to delete: keeps its row and does not stop the others
+		$stuck->method('isEnabled')->willReturn(false);
+		$stuck->method('delete')->willThrowException(new \RuntimeException('disk error'));
 		$this->settings->method('protectAdmins')->willReturn(true);
 		$this->gm->method('isAdmin')->willReturnCallback(fn (string $uid) => $uid === 'boss');
 		$off = $this->createMock(IUser::class);
@@ -233,8 +237,8 @@ class UserServiceTest extends TestCase {
 		$back->method('isEnabled')->willReturn(true);
 		$boss = $this->createMock(IUser::class);
 		$boss->method('isEnabled')->willReturn(false);
-		$this->um->method('get')->willReturnMap([['off', $off], ['back', $back], ['boss', $boss], ['gone', null]]);
-		$off->expects($this->once())->method('delete');
+		$this->um->method('get')->willReturnMap([['stuck', $stuck], ['off', $off], ['back', $back], ['boss', $boss], ['gone', null]]);
+		$off->expects($this->once())->method('delete')->willReturn(true);
 		$back->expects($this->never())->method('delete');
 		$boss->expects($this->never())->method('delete');
 		// Kept accounts keep their row (and SCIM id); only the date goes.
@@ -273,5 +277,39 @@ class UserServiceTest extends TestCase {
 		$this->um->method('createUser')->willThrowException(new \RuntimeException('disk full'));
 		$this->expectException(\RuntimeException::class);
 		$this->svc->create(['userName' => 'ann']);
+	}
+
+	public function testARefusedCreateLeavesNoAccountBehind(): void {
+		$this->um->method('userExists')->willReturn(false);
+		$this->um->expects($this->never())->method('createUser');
+		foreach ([['emails' => [['value' => 'nope']]], ['active' => 'maybe'], ['externalId' => str_repeat('x', 256)]] as $body) {
+			try {
+				$this->svc->create(['userName' => 'ann'] + $body);
+				$this->fail('expected 400');
+			} catch (ScimException $e) {
+				$this->assertSame(400, $e->status);
+			}
+		}
+	}
+
+	public function testARefusedChangeChangesNothing(): void {
+		$u = $this->user();
+		$u->expects($this->never())->method('setDisplayName');
+		$this->store->expects($this->never())->method('setUserExternalId');
+		$this->expectException(ScimException::class);
+		$this->svc->replace('sid', ['displayName' => 'New', 'externalId' => 'e', 'emails' => [['value' => 'nope']]]);
+	}
+
+	public function testHalfANameDoesNotReplaceTheDisplayName(): void {
+		$u = $this->user();
+		$u->expects($this->once())->method('setDisplayName')->with('Ann Jones');
+		$this->svc->patch('sid', ['Operations' => [['op' => 'replace', 'path' => 'name.familyName', 'value' => 'Jones']]]);
+		$this->svc->patch('sid', ['Operations' => [['op' => 'replace', 'value' => ['name.givenName' => 'Ann', 'name.familyName' => 'Jones']]]]);
+	}
+
+	public function testLongDisplayNameIsCut(): void {
+		$u = $this->user();
+		$u->expects($this->once())->method('setDisplayName')->with(str_repeat('é', 64));
+		$this->svc->replace('sid', ['displayName' => str_repeat('é', 70)]);
 	}
 }

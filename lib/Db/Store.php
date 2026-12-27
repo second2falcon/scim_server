@@ -82,6 +82,23 @@ class Store {
 		return $this->row('scim_users', 'uid', $uid);
 	}
 
+	/**
+	 * The existing rows of many accounts at once, looked up by `uid` or `scim_id`. Never creates rows.
+	 * @param list<string> $values
+	 * @return list<array{uid:string,scim_id:string,external_id:?string,created_at:int,pending_delete_at:?int,managed:bool}>
+	 */
+	public function userRows(string $column, array $values): array {
+		$rows = [];
+		foreach (array_chunk($values, 1000) as $chunk) { // databases limit the number of parameters
+			$q = $this->db->getQueryBuilder();
+			$q->select('*')->from('scim_users')->where($q->expr()->in($column, $q->createNamedParameter($chunk, IQueryBuilder::PARAM_STR_ARRAY)));
+			foreach ($q->executeQuery()->fetchAll() as $row) {
+				$rows[] = ['uid' => (string)$row['uid']] + self::typed($row);
+			}
+		}
+		return $rows;
+	}
+
 	public function uidByScimId(string $scimId): ?string {
 		return $this->find('scim_users', 'uid', 'scim_id', $scimId);
 	}
@@ -184,9 +201,9 @@ class Store {
 		$this->set('scim_groups', 'gid', $gid, 'ignored', $ignored ? 1 : 0);
 	}
 
-	/** Re-key the row of an excluded group to the group that now exists for it, keeping the SCIM id the IdP knows. */
-	public function moveGroupRow(string $fromGid, string $toGid): void {
-		$this->set('scim_groups', 'gid', $fromGid, 'ignored', 0);
+	/** Re-key the row of an excluded group to the group that now exists for it (or to its new name), keeping the SCIM id the IdP knows. */
+	public function moveGroupRow(string $fromGid, string $toGid, bool $ignored = false): void {
+		$this->set('scim_groups', 'gid', $fromGid, 'ignored', $ignored ? 1 : 0);
 		$this->set('scim_groups', 'gid', $fromGid, 'gid', $toGid);
 	}
 
@@ -217,6 +234,10 @@ class Store {
 				return $this->row($table, $key, $id); // a concurrent request created the row: use theirs
 			}
 		}
+		return self::typed($row);
+	}
+
+	private static function typed(array $row): array {
 		$row['created_at'] = (int)$row['created_at'];
 		$row['managed'] = !empty($row['managed']);
 		$row['pending_delete_at'] = isset($row['pending_delete_at']) ? (int)$row['pending_delete_at'] : null;

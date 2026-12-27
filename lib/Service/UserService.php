@@ -18,6 +18,7 @@ use OCP\IUser;
 use OCP\IUserManager;
 use OCP\Mail\IMailer;
 use OCP\Security\ISecureRandom;
+use Psr\Log\LoggerInterface;
 
 class UserService {
 	public const SCHEMA = 'urn:ietf:params:scim:schemas:core:2.0:User';
@@ -32,12 +33,13 @@ class UserService {
 		private ISecureRandom $random,
 		private IURLGenerator $urls,
 		private IMailer $mailer,
+		private LoggerInterface $logger,
 	) {
 	}
 
-	public function toScim(IUser $user): array {
+	public function toScim(IUser $user, ?array $row = null): array {
 		$uid = $user->getUID();
-		$row = $this->store->userRow($uid);
+		$row ??= $this->store->userRow($uid);
 		$res = [
 			'schemas' => [self::SCHEMA],
 			'id' => $row['scim_id'],
@@ -77,7 +79,7 @@ class UserService {
 			};
 			$found = array_values(array_filter($candidates, fn ($u) => $u !== null && $this->visible($u->getUID())));
 			$total = count($found);
-			$page = $startIndex === 1 ? $found : [];
+			$page = $startIndex === 1 ? array_slice($found, 0, $count) : [];
 		} elseif ($this->settings->managedOnly()) {
 			$total = $this->store->countManagedUsers();
 			$uids = $count === 0 ? [] : $this->store->managedUsers($count, $startIndex - 1);
@@ -86,12 +88,13 @@ class UserService {
 			$total = array_sum($this->users->countUsers());
 			$page = $count === 0 ? [] : array_values($this->users->search('', $count, $startIndex - 1));
 		}
+		$rows = array_column($this->store->userRows('uid', array_map(fn (IUser $u) => $u->getUID(), $page)), null, 'uid');
 		return [
 			'schemas' => ['urn:ietf:params:scim:api:messages:2.0:ListResponse'],
 			'totalResults' => $total,
 			'startIndex' => $startIndex,
 			'itemsPerPage' => count($page),
-			'Resources' => array_map(fn (IUser $u) => $this->toScim($u), array_slice($page, 0, $count ?: self::MAX)),
+			'Resources' => array_map(fn (IUser $u) => $this->toScim($u, $rows[$u->getUID()] ?? null), $page),
 		];
 	}
 
@@ -103,7 +106,7 @@ class UserService {
 		if ($this->users->userExists($uid)) {
 			throw new ScimException(409, "User $uid already exists", 'uniqueness');
 		}
-		$this->assertExternalIdFree($body['externalId'] ?? null, null);
+		$changes = $this->validate($body, null); // before creating: a refused request must not leave an account behind
 		// Login happens through the IdP; the password only has to satisfy any password policy.
 		$password = $this->random->generate(32) . 'Aa1!';
 		try {
@@ -122,20 +125,26 @@ class UserService {
 			throw new ScimException(400, "Cannot create user $uid", 'invalidValue');
 		}
 		$this->store->setUserManaged($user->getUID());
-		$this->apply($user, $body, true);
+		$this->apply($user, $changes);
 		return $this->toScim($user);
 	}
 
 	/** PUT: attributes that are present replace the current ones. */
 	public function replace(string $scimId, array $body): array {
 		$user = $this->find($scimId);
-		$this->apply($user, $body);
+		$this->guardAdmin($user); // every change, not only disabling: a changed email is a password reset away from a takeover
+		$this->apply($user, $this->validate($body, $user->getUID()));
 		return $this->toScim($user);
 	}
 
 	public function patch(string $scimId, array $body): array {
 		$user = $this->find($scimId);
-		$this->apply($user, Patch::userAttrs($body));
+		$this->guardAdmin($user);
+		$attrs = Patch::userAttrs($body);
+		if (!isset($attrs['name']['formatted']) && !isset($attrs['name']['givenName'], $attrs['name']['familyName'])) {
+			unset($attrs['name']); // only a first or last name: Nextcloud has one display name and must not lose the other half
+		}
+		$this->apply($user, $this->validate($attrs, $user->getUID()));
 		return $this->toScim($user);
 	}
 
@@ -145,7 +154,9 @@ class UserService {
 		$this->guardAdmin($user);
 		switch ($this->settings->deleteMode()) {
 			case 'delete':
-				$user->delete();
+				if (!$user->delete()) {
+					throw new ScimException(500, "Nextcloud could not delete user $uid");
+				}
 				$this->store->deleteUserRow($uid);
 				return;
 			case 'disable_purge':
@@ -171,9 +182,15 @@ class UserService {
 			} elseif ($user->isEnabled() || ($this->settings->protectAdmins() && $this->groups->isAdmin($uid))) {
 				$this->store->clearPendingDelete($uid); // enabled again or an administrator by now: keep the account and its SCIM id
 			} else {
-				$user->delete();
-				$this->store->deleteUserRow($uid);
-				$n++;
+				try { // one account that cannot be deleted must not block the others; it is tried again on the next run
+					if (!$user->delete()) {
+						throw new \RuntimeException('the user backend refused');
+					}
+					$this->store->deleteUserRow($uid);
+					$n++;
+				} catch (\Throwable $e) {
+					$this->logger->error('SCIM: could not delete account {uid}', ['app' => 'scim_server', 'uid' => $uid, 'exception' => $e]);
+				}
 			}
 		}
 		return $n;
@@ -193,42 +210,57 @@ class UserService {
 		return !$this->settings->managedOnly() || $this->store->userRow($uid)['managed'];
 	}
 
-	private function apply(IUser $user, array $a, bool $creating = false): void {
-		$uid = $user->getUID();
-		$this->guardAdmin($user); // every change, not only disabling: a changed email is a password reset away from a takeover
-		if (isset($a['userName']) && is_string($a['userName']) && strcasecmp($a['userName'], $uid) !== 0) {
+	/**
+	 * Check a whole request before anything is written, so a refused one changes nothing.
+	 * @param ?string $uid the account that is changed, null when creating
+	 * @return array{externalId?:?string,display?:string,mail?:string,active?:bool} only what the request changes
+	 */
+	private function validate(array $a, ?string $uid): array {
+		$out = [];
+		if ($uid !== null && isset($a['userName']) && is_string($a['userName']) && strcasecmp($a['userName'], $uid) !== 0) {
 			throw new ScimException(400, "userName cannot be changed (Nextcloud user ids are permanent): the account is '$uid', the request sent '{$a['userName']}'", 'mutability');
 		}
-		$active = null;
 		if (array_key_exists('active', $a)) {
 			// Entra: "False". null (also a PATCH remove) is not a boolean, and filter_var would read it as false.
 			$active = $a['active'] === null ? null : filter_var($a['active'], FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
-			if ($active === null) {
+			if (!is_bool($active)) {
 				throw new ScimException(400, 'active must be a boolean', 'invalidValue');
 			}
+			$out['active'] = $active;
 		}
 		if (array_key_exists('externalId', $a)) {
-			$ext = is_string($a['externalId']) && $a['externalId'] !== '' ? $a['externalId'] : null;
-			$this->assertExternalIdFree($ext, $uid);
-			$this->store->setUserExternalId($uid, $ext);
-		} elseif ($creating) {
-			$this->store->userRow($uid);
+			$out['externalId'] = is_string($a['externalId']) && $a['externalId'] !== '' ? $a['externalId'] : null;
+			$this->assertExternalIdFree($out['externalId'], $uid);
 		}
-		$name = is_array($a['name'] ?? null) ? $a['name'] : [];
+		$name = array_filter(is_array($a['name'] ?? null) ? $a['name'] : [], 'is_string');
 		$display = $a['displayName'] ?? $name['formatted'] ?? trim(($name['givenName'] ?? '') . ' ' . ($name['familyName'] ?? ''));
-		if (is_string($display) && $display !== '') {
-			$user->setDisplayName($display);
+		if (is_string($display) && trim($display) !== '') {
+			$out['display'] = mb_substr(trim($display), 0, 64); // Nextcloud refuses longer ones; better a cut name than no account
 		}
-		if (array_key_exists('emails', $a) && is_array($a['emails'])) {
-			$mail = $this->primaryEmail($a['emails']);
-			if ($mail !== '' && !$this->mailer->validateMailAddress($mail)) {
+		if (is_array($a['emails'] ?? null)) {
+			$out['mail'] = $this->primaryEmail($a['emails']);
+			if ($out['mail'] !== '' && !$this->mailer->validateMailAddress($out['mail'])) {
 				throw new ScimException(400, 'Invalid email address', 'invalidValue');
 			}
-			$user->setSystemEMailAddress($mail);
 		}
-		if ($active !== null) {
-			$user->setEnabled($active);
-			if ($active) {
+		return $out;
+	}
+
+	/** @param array{externalId?:?string,display?:string,mail?:string,active?:bool} $changes from validate() */
+	private function apply(IUser $user, array $changes): void {
+		$uid = $user->getUID();
+		if (array_key_exists('externalId', $changes)) {
+			$this->store->setUserExternalId($uid, $changes['externalId']);
+		}
+		if (isset($changes['display'])) {
+			$user->setDisplayName($changes['display']);
+		}
+		if (isset($changes['mail'])) {
+			$user->setSystemEMailAddress($changes['mail']);
+		}
+		if (isset($changes['active'])) {
+			$user->setEnabled($changes['active']);
+			if ($changes['active']) {
 				$this->store->setPendingDelete($uid, null);
 			}
 		}

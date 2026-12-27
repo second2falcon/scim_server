@@ -28,22 +28,37 @@ class GroupServiceTest extends TestCase {
 	private Settings&MockObject $settings;
 	private GroupService $svc;
 	private bool $groupManaged = false;
+	private ?string $knownUid = null;
 
 	protected function setUp(): void {
 		$this->gm = $this->createMock(IGroupManager::class);
 		$this->um = $this->createMock(IUserManager::class);
+		$this->gm->method('search')->willReturn([]);
 		$this->store = $this->createMock(Store::class);
 		$this->settings = $this->createMock(Settings::class);
 		$this->store->method('groupRow')->willReturnCallback(fn () => ['scim_id' => 'gsid', 'external_id' => null, 'created_at' => 1, 'managed' => $this->groupManaged]);
 		$this->store->method('userRow')->willReturn(['scim_id' => 'usid', 'external_id' => null, 'created_at' => 1, 'pending_delete_at' => null, 'managed' => false]);
+		$this->store->method('userRows')->willReturnCallback(fn (string $column, array $values) => $this->rows($column, $values));
 		$this->svc = new GroupService($this->gm, $this->um, $this->store, $this->settings, $this->createMock(IURLGenerator::class));
+	}
+
+	/** What Store::userRows() finds: the account of knownUser() by SCIM id, and a row for every member asked for by uid. */
+	private function rows(string $column, array $values): array {
+		$rows = [];
+		foreach ($values as $v) {
+			if ($column === 'uid' || $v === 'usid' && $this->knownUid !== null) {
+				$uid = $column === 'uid' ? $v : $this->knownUid;
+				$rows[] = ['uid' => $uid, 'scim_id' => $column === 'uid' ? 'x' . $v : $v, 'external_id' => null, 'created_at' => 1, 'pending_delete_at' => null, 'managed' => $uid === 'scimuser'];
+			}
+		}
+		return $rows;
 	}
 
 	private function group(string $gid, array $members = []): IGroup&MockObject {
 		$g = $this->createMock(IGroup::class);
 		$g->method('getGID')->willReturn($gid);
 		$g->method('getDisplayName')->willReturn($gid);
-		$g->method('getUsers')->willReturn($members);
+		$g->method('searchUsers')->willReturn($members);
 		$this->store->method('gidByScimId')->with('gsid')->willReturn($gid);
 		$this->gm->method('get')->with($gid)->willReturn($g);
 		return $g;
@@ -83,14 +98,14 @@ class GroupServiceTest extends TestCase {
 		return $u;
 	}
 
-	private function knownUser(string $scimId, IUser $u): void {
-		$this->store->method('uidByScimId')->willReturnCallback(fn ($id) => $id === $scimId ? $u->getUID() : null);
+	private function knownUser(IUser $u): void {
+		$this->knownUid = $u->getUID();
 		$this->um->method('get')->willReturn($u);
 	}
 
 	public function testPatchAddMember(): void {
 		$g = $this->group('staff');
-		$this->knownUser('usid', $ann = $this->member('ann'));
+		$this->knownUser($ann = $this->member('ann'));
 		$g->method('inGroup')->willReturn(false);
 		$g->expects($this->once())->method('addUser')->with($ann);
 		$this->svc->patch('gsid', ['Operations' => [['op' => 'add', 'path' => 'members', 'value' => [['value' => 'usid']]]]]);
@@ -98,7 +113,7 @@ class GroupServiceTest extends TestCase {
 
 	public function testPatchRemoveMemberWithFilterPath(): void {
 		$g = $this->group('staff');
-		$this->knownUser('usid', $ann = $this->member('ann'));
+		$this->knownUser($ann = $this->member('ann'));
 		$g->method('inGroup')->willReturn(true);
 		$g->expects($this->once())->method('removeUser')->with($ann);
 		$this->svc->patch('gsid', ['Operations' => [['op' => 'remove', 'path' => 'members[value eq "usid"]']]]);
@@ -107,7 +122,7 @@ class GroupServiceTest extends TestCase {
 	public function testPutReplacesMembership(): void {
 		$old = $this->member('old');
 		$g = $this->group('staff', [$old]);
-		$this->knownUser('usid', $ann = $this->member('ann'));
+		$this->knownUser($ann = $this->member('ann'));
 		$g->method('inGroup')->willReturn(false);
 		$g->expects($this->once())->method('removeUser')->with($old);
 		$g->expects($this->once())->method('addUser')->with($ann);
@@ -116,7 +131,6 @@ class GroupServiceTest extends TestCase {
 
 	public function testUnknownMemberIsRejected(): void {
 		$this->group('staff');
-		$this->store->method('uidByScimId')->willReturn(null);
 		try {
 			$this->svc->patch('gsid', ['Operations' => [['op' => 'add', 'path' => 'members', 'value' => [['value' => 'ghost']]]]]);
 			$this->fail('expected 400');
@@ -126,7 +140,11 @@ class GroupServiceTest extends TestCase {
 	}
 
 	public function testRenameKeepsGid(): void {
-		$g = $this->group('staff');
+		$g = $this->createMock(IGroup::class);
+		$g->method('getGID')->willReturn('staff');
+		$g->method('getDisplayName')->willReturn('staff');
+		$this->store->method('gidByScimId')->willReturn('staff');
+		$this->gm->method('get')->willReturnCallback(fn (string $gid) => $gid === 'staff' ? $g : null);
 		$g->expects($this->once())->method('setDisplayName')->with('Staff members');
 		$this->svc->replace('gsid', ['displayName' => 'Staff members']);
 	}
@@ -154,7 +172,7 @@ class GroupServiceTest extends TestCase {
 
 	public function testDeleteRemovesGroupOnly(): void {
 		$g = $this->group('staff');
-		$g->expects($this->once())->method('delete');
+		$g->expects($this->once())->method('delete')->willReturn(true);
 		$this->store->expects($this->once())->method('deleteGroupRow')->with('staff');
 		$this->svc->delete('gsid');
 	}
@@ -173,7 +191,7 @@ class GroupServiceTest extends TestCase {
 
 	public function testExcludedGroupAcceptsLaterRequests(): void {
 		$this->store->method('gidByScimId')->with('gsid')->willReturn('Everyone');
-		$this->store->method('ignoredGroupRow')->willReturn(['scim_id' => 'gsid', 'external_id' => null, 'created_at' => 1]);
+		$this->store->method('ignoredGroupRow')->willReturnCallback(fn (string $gid) => $gid === 'Everyone' ? ['scim_id' => 'gsid', 'external_id' => null, 'created_at' => 1] : null);
 		$this->settings->method('groupAllowed')->willReturn(false);
 		$this->gm->expects($this->never())->method('createGroup');
 		$this->assertSame([], $this->svc->get('gsid')['members']);
@@ -185,12 +203,12 @@ class GroupServiceTest extends TestCase {
 
 	public function testRenamedToAllowedNameCreatesGroupKeepingScimId(): void {
 		$this->store->method('gidByScimId')->with('gsid')->willReturn('Everyone');
-		$this->store->method('ignoredGroupRow')->willReturn(['scim_id' => 'gsid', 'external_id' => null, 'created_at' => 1]);
+		$this->store->method('ignoredGroupRow')->willReturnCallback(fn (string $gid) => $gid === 'Everyone' ? ['scim_id' => 'gsid', 'external_id' => null, 'created_at' => 1] : null);
 		$this->settings->method('groupAllowed')->with('nextcloud-staff')->willReturn(true);
 		$g = $this->createMock(IGroup::class);
 		$g->method('getGID')->willReturn('nextcloud-staff');
 		$g->method('getDisplayName')->willReturn('nextcloud-staff');
-		$g->method('getUsers')->willReturn([]);
+		$g->method('searchUsers')->willReturn([]);
 		$this->gm->expects($this->once())->method('createGroup')->with('nextcloud-staff')->willReturn($g);
 		$this->store->expects($this->once())->method('moveGroupRow')->with('Everyone', 'nextcloud-staff');
 		$res = $this->svc->replace('gsid', ['displayName' => 'nextcloud-staff']);
@@ -201,7 +219,6 @@ class GroupServiceTest extends TestCase {
 		$this->gm->method('get')->willReturn(null);
 		$this->gm->method('search')->willReturn([]);
 		$this->store->method('ignoredGroupRow')->willReturn(null);
-		$this->store->method('uidByScimId')->willReturn(null);
 		$this->settings->method('groupAllowed')->willReturn(true);
 		$this->gm->expects($this->never())->method('createGroup');
 		try {
@@ -224,7 +241,7 @@ class GroupServiceTest extends TestCase {
 		$g = $this->createMock(IGroup::class);
 		$g->method('getGID')->willReturn('SAML_DATA-MGMT');
 		$g->method('getDisplayName')->willReturn('SAML_DATA-MGMT');
-		$g->method('getUsers')->willReturn([]);
+		$g->method('searchUsers')->willReturn([]);
 		$this->gm->expects($this->once())->method('createGroup')->with('SAML_DATA-MGMT')->willReturn($g);
 		$this->assertSame('DATA-MGMT', $svc->create(['displayName' => 'DATA-MGMT'])['displayName']);
 	}
@@ -236,7 +253,7 @@ class GroupServiceTest extends TestCase {
 		$g = $this->createMock(IGroup::class);
 		$g->method('getGID')->willReturn('SAML_DATA-MGMT');
 		$g->method('getDisplayName')->willReturn('SAML_DATA-MGMT');
-		$g->method('getUsers')->willReturn([]);
+		$g->method('searchUsers')->willReturn([]);
 		$this->gm->expects($this->once())->method('get')->with('SAML_DATA-MGMT')->willReturn($g);
 		$res = $svc->list('displayName eq "DATA-MGMT"', 1, 100);
 		$this->assertSame('DATA-MGMT', $res['Resources'][0]['displayName']);
@@ -251,15 +268,14 @@ class GroupServiceTest extends TestCase {
 		$store->method('gidByScimId')->with('gsid')->willReturn('SAML_DATA');
 		$store->method('groupRow')->willReturn(['scim_id' => 'gsid', 'external_id' => null, 'created_at' => 1, 'managed' => false]);
 		$store->method('ignoredGroupRow')->willReturn(null);
-		$store->method('uidByScimId')->willReturnCallback(fn ($id) => $id === 'usid' ? 'scimuser' : null);
-		// the SCIM-created account is managed; the SAML account is not
-		$store->method('userRow')->willReturnCallback(fn ($uid) => ['scim_id' => 'x' . $uid, 'external_id' => null, 'created_at' => 1, 'pending_delete_at' => null, 'managed' => $uid === 'scimuser']);
+		$this->knownUid = 'scimuser';
+		$store->method('userRows')->willReturnCallback(fn (string $column, array $values) => $this->rows($column, $values));
 		$scim = $this->member('scimuser');
 		$saml = $this->member('samluser');
 		$g = $this->createMock(IGroup::class);
 		$g->method('getGID')->willReturn('SAML_DATA');
 		$g->method('getDisplayName')->willReturn('SAML_DATA');
-		$g->method('getUsers')->willReturn([$scim, $saml]);
+		$g->method('searchUsers')->willReturn([$scim, $saml]);
 		$this->gm->method('get')->with('SAML_DATA')->willReturn($g);
 		$this->um->method('get')->willReturn($scim);
 		return [new GroupService($this->gm, $this->um, $store, $settings, $this->createMock(IURLGenerator::class)), $g, $scim, $saml, $store];
@@ -290,5 +306,57 @@ class GroupServiceTest extends TestCase {
 		$g->expects($this->once())->method('removeUser')->with($scim);
 		$store->expects($this->once())->method('deleteGroupRow')->with('SAML_DATA');
 		$svc->delete('gsid');
+	}
+
+	/** Nextcloud's createGroup() returns an existing group: without a check an excluded group could take over `admin`. */
+	public function testExcludedGroupCannotTakeOverAnExistingGroup(): void {
+		$admin = $this->createMock(IGroup::class);
+		$admin->method('getGID')->willReturn('admin');
+		$admin->method('getDisplayName')->willReturn('admin');
+		$this->gm->method('get')->willReturnCallback(fn (string $gid) => $gid === 'admin' ? $admin : null);
+		$this->gm->method('createGroup')->willReturn($admin);
+		$this->store->method('gidByScimId')->willReturn('Everyone');
+		$this->store->method('ignoredGroupRow')->willReturnCallback(fn (string $gid) => $gid === 'Everyone' ? ['scim_id' => 'gsid'] : null);
+		$this->settings->method('groupAllowed')->willReturn(true);
+		$this->knownUser($this->member('ann'));
+		$admin->expects($this->never())->method('addUser');
+		$this->store->expects($this->never())->method('setGroupManaged');
+		foreach ([
+			fn () => $this->svc->replace('gsid', ['displayName' => 'admin', 'members' => [['value' => 'usid']]]),
+			fn () => $this->svc->patch('gsid', ['Operations' => [['op' => 'replace', 'path' => 'displayName', 'value' => 'admin']]]),
+		] as $call) {
+			try {
+				$call();
+				$this->fail('expected 409');
+			} catch (ScimException $e) {
+				$this->assertSame(409, $e->status);
+			}
+		}
+	}
+
+	public function testMembersAreReadWithOneQueryWhateverTheGroupSize(): void {
+		$g = $this->group('staff', array_map(fn (int $i) => $this->member("u$i"), range(1, 500)));
+		$g->expects($this->never())->method('getUsers');
+		$this->store->expects($this->once())->method('userRows');
+		$this->store->expects($this->never())->method('userRow');
+		$this->assertCount(500, $this->svc->get('gsid')['members']);
+	}
+
+	public function testRemovingAnUnknownMemberIsNotAnError(): void {
+		$g = $this->group('staff');
+		$g->expects($this->never())->method('removeUser');
+		$this->assertSame('gsid', $this->svc->patch('gsid', ['Operations' => [['op' => 'remove', 'path' => 'members[value eq "ghost"]']]])['id']);
+	}
+
+	public function testExcludedGroupStaysAcknowledgedWhenALocalGroupHasItsName(): void {
+		$local = $this->createMock(IGroup::class);
+		$local->method('getGID')->willReturn('Everyone');
+		$local->method('getDisplayName')->willReturn('Everyone');
+		$this->gm->method('get')->willReturn($local);
+		$this->store->method('gidByScimId')->willReturn('Everyone');
+		$this->store->method('ignoredGroupRow')->willReturn(['scim_id' => 'gsid', 'external_id' => null, 'created_at' => 1]);
+		$this->settings->method('groupAllowed')->willReturn(false);
+		$local->expects($this->never())->method('addUser');
+		$this->assertSame([], $this->svc->replace('gsid', ['displayName' => 'Everyone', 'members' => [['value' => 'usid']]])['members']);
 	}
 }
