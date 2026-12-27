@@ -380,12 +380,14 @@ jobs:
           php occ app:enable scim_server
       - name: Start Nextcloud (reachable from the authentik containers)
         run: NC_DIR=$PWD/server NC_BIND=0.0.0.0 NC_TRUSTED=host.docker.internal NC_URL=http://127.0.0.1:8089 server/apps/scim_server/tests/integration/setup.sh
-      - name: authentik provisions Nextcloud (and the latencies are measured)
+      - name: authentik provisions Nextcloud (a release also measures the latencies)
         env:
+          # Measuring takes most of this job's time. Tags only get here through the release workflow.
+          TIMING: ${{ startsWith(github.ref, 'refs/tags/') && '1' || '' }}
           TIMINGS_JSON: ${{ runner.temp }}/timings.json
         run: NC_DIR=$PWD/server SCIM_TEST_DISPOSABLE_INSTANCE=1 server/apps/scim_server/tests/authentik/run.sh
       - name: Upload the measured latencies
-        if: always()
+        if: always() && startsWith(github.ref, 'refs/tags/')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: timings

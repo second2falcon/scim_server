@@ -7,6 +7,7 @@
 # are checked in Nextcloud. Needs docker, curl, jq, php, and a running Nextcloud reachable from the containers
 # as http://host.docker.internal:8089 (tests/integration/setup.sh with NC_BIND=0.0.0.0).
 # Usage: NC_DIR=/path/to/server SCIM_TEST_DISPOSABLE_INSTANCE=1 tests/authentik/run.sh
+#   TIMING=1: also measure the provisioning latencies (minutes: group membership may wait for authentik's next sync).
 set -euo pipefail
 : "${NC_DIR:?set NC_DIR to the Nextcloud server checkout}"
 [[ "${SCIM_TEST_DISPOSABLE_INSTANCE:-}" == 1 ]] || { echo "Only for a throw-away Nextcloud. Set SCIM_TEST_DISPOSABLE_INSTANCE=1 to run." >&2; exit 1; }
@@ -117,6 +118,11 @@ eventually "reactivating alice enables her account again" bash -c "php '$NC_DIR/
 ak DELETE "/core/users/$BOB_PK/" >/dev/null
 eventually "deleting bob in authentik disables his account (delete mode: disable, delete later)" bash -c "php '$NC_DIR/occ' user:info '$BOB' --output=json | jq -e '.enabled == false'"
 
+finish() {
+	echo; [[ $fails == 0 ]] && echo "all passed" || { echo "$fails failed"; tail -n 30 "$NC_DIR/data/nextcloud.log" 2>/dev/null || true; exit 1; }
+}
+[[ "${TIMING:-}" == 1 ]] || { finish; exit 0; }
+
 # ---- Timing: how long until a change in authentik shows up in Nextcloud -------------------------------------
 # End to end: the authentik API call returns -> authentik's worker queue and SCIM client -> HTTP -> Nextcloud.
 # Nextcloud is polled over SCIM every 100 ms, so every number has about that resolution. One runner, one
@@ -193,4 +199,4 @@ summary=$(printf '### Provisioning latency: authentik %s -> Nextcloud %s (SCIM S
 echo; echo "$summary"
 [ -z "${GITHUB_STEP_SUMMARY:-}" ] || echo "$summary" >> "$GITHUB_STEP_SUMMARY"
 
-echo; [[ $fails == 0 ]] && echo "all passed" || { echo "$fails failed"; tail -n 30 "$NC_DIR/data/nextcloud.log" 2>/dev/null || true; exit 1; }
+finish
